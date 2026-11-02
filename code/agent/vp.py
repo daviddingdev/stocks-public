@@ -435,21 +435,30 @@ def _review_slot_budget(timeout, analyst_est_min=25):
     reported `misses: []`. An ops session is ALLOWED 120-150 min, so a fixed 90-minute wait
     is structurally shorter than a legitimate holder.
 
-    The real constraint is the trade session's 09:05-14:05Z usage lookback: the review must
-    FINISH before 09:05Z. So wait until (09:05Z - review timeout - the analyst's estimate),
-    which is the last instant starting is still useful, rather than an arbitrary 90 minutes.
-    Outside a weekday morning there is no band to beat and the old bound stands."""
+    The real constraint is the trade session: the review must FINISH before it reads the
+    brief. Until 2026-11-01 that meant the 09:05-14:05Z usage lookback (band start 09:05Z);
+    with the 5-hour window gone (David 11-01, memo weekly-guard-no-band) the band is off and
+    the deadline is the 14:05Z trade reservation less the queue's margin. If the box ever
+    switches the band back on (config/claudeq.json "band"), its start is the deadline again.
+    So wait until (deadline - review timeout - the analyst's estimate), the last instant
+    starting is still useful, rather than an arbitrary 90 minutes.
+    Outside a weekday there is no trade session to beat and the old bound stands."""
     now = dt.datetime.now(dt.timezone.utc)
     try:
         import claudeq
-        band = (claudeq.CONFIG.get("band") if hasattr(claudeq, "CONFIG") else None) or [[9, 5]]
-        bh, bm = band[0]
+        c = claudeq.cfg()
+        band = c.get("band") or []
+        if band:
+            bh, bm, margin = band[0][0], band[0][1], 0
+        else:
+            bh, bm, margin = 14, 5, int(c.get("margin_min", 5))
     except Exception:
-        bh, bm = 9, 5
-    if now.weekday() >= 5:                       # no trade session tomorrow morning
+        bh, bm, margin = 14, 5, 5
+    if now.weekday() >= 5:                       # no trade session today
         return 5400, None
     deadline = now.replace(hour=bh, minute=bm, second=0, microsecond=0) \
-        - dt.timedelta(seconds=timeout) - dt.timedelta(minutes=analyst_est_min)
+        - dt.timedelta(minutes=margin) - dt.timedelta(seconds=timeout) \
+        - dt.timedelta(minutes=analyst_est_min)
     if deadline <= now:
         return 0, deadline
     return int(min((deadline - now).total_seconds(), 5 * 3600)), deadline
@@ -540,7 +549,7 @@ def review(timeout=1800):
         import claudeq
         wait_s, deadline = _review_slot_budget(timeout)
         if wait_s <= 0:
-            return _defer_review(deadline, "past the 09:05Z lookback deadline")
+            return _defer_review(deadline, f"past the {deadline:%H:%M}Z pre-trade start deadline")
         with claudeq.slot("vp review", "vp", "review", timeout_s=wait_s):
             p = subprocess.run([runner.CLAUDE_BIN, "-p", prompt, "--dangerously-skip-permissions",
                                 "--strict-mcp-config", "--mcp-config", str(nomcp),

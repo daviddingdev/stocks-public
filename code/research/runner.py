@@ -314,6 +314,8 @@ def launch(prompt, log_path, job=None, kind=None, sub=None, est_min=None, wait_s
         got, _why = claudeq.wait_and_take(job, os.getpid(), kind or job, sub, est_min, log_path,
                                           timeout_s=wait_s)
         if not got:
+            if str(_why).startswith("weekly guard"):       # held near the 7-day limit, not busy (memo 11-01)
+                return _slot_skip(job, kind, _why)
             h = claudeq._read(claudeq.HOLDER) or {}
             return _slot_skip(job, kind, f"Claude slot busy after {wait_s}s: {h.get('job', '?')} still running")
     # A job that WAITED for the slot must choose its work now, not when it was filed. Pass a
