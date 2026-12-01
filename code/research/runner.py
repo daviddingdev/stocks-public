@@ -168,7 +168,8 @@ _CHILDREN = {}   # pid -> Popen, so this process reaps what it spawned
 # estimate and stopped the queue for 12 other jobs across 19h (2026-09-07).
 # notes (sources/notes_review.py, 2026-09-27) runs inside `claudeq.py run --est 40`, whose own
 # 98-min timeout kills only notes_review.py, never this detached child; 70 dies first.
-CAP_MIN = {"research": 150, "finish": 45, "update": 25, "notes": 70}
+CAP_MIN = {"research": 150, "finish": 45, "update": 25, "notes": 70,
+           "board": 100}   # the weekly pick list (board_cron.py, est 60, 2026-12-01)
 
 
 # ---------- MCP scope: which sessions see the broker (brokera-1, 2026-09-22) ----------
@@ -416,8 +417,18 @@ def run_state(log_path):
     if p is not None:
         return "alive" if p.poll() is None else "exited"   # poll() reaps
     try:  # spawned before a dashboard restart — ask the kernel
-        st = Path(f"/proc/{pid}/stat").read_text()
-        return "exited" if st.rsplit(")", 1)[1].split()[0] == "Z" else "alive"
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return "exited"
+        # A REUSED pid is not our run: a process that started after the pid file was written is
+        # someone else's. AMZN's Oct-3 pid file pointed at an unrelated live process on 2026-12-01,
+        # so every update:AMZN the queue dispatched was dropped as "already running".
+        btime = int(next(ln.split()[1] for ln in Path("/proc/stat").read_text().splitlines()
+                         if ln.startswith("btime")))
+        started = btime + int(fields[19]) / os.sysconf("SC_CLK_TCK")      # field 22, starttime
+        if started > pid_file(log_path).stat().st_mtime + 5:
+            return "exited"
+        return "alive"
     except Exception:
         return "exited"
 
@@ -468,6 +479,31 @@ def research_log(tk):
     return LOGS / f"research_{tk.upper()}.log"
 
 
+# v0.4 pick bar (David 2026-12-01: "we should only have suggestions on the best, i.e. significantly
+# underpriced and both qualitative and quantitative tailwinds that aren't being properly priced").
+# Every teardown and update writes these, and research/buywatch.py bar_check() tests them in code.
+PICK_FIELDS = (
+    "THE PICK BAR (EVALUATION-FRAMEWORK.md §The pick bar, v0.4): also write these three fields in "
+    "lenses.json `overall`, even when the name fails a test, so the fold names the real reason. "
+    "(1) quant_tailwind: [{\"what\", \"metric\", \"series\": [{\"period\", \"value\"}] oldest first, "
+    "\"direction\": \"up\"|\"down\", \"source\"}]: at least one MEASURED trend from the filings "
+    "(revenue growth accelerating, margins expanding, FCF inflecting, estimates rising, share count "
+    "falling, insider buying), with the numbers and the XBRL tag in source. Each period is its end "
+    "date (YYYY-MM-DD); when the trend is a raw line item, metric is its key in the shelf fincard's "
+    "series (revenue, op_income, cfo, capex, shares_diluted_wavg, ...) and code checks every number "
+    "against it within 2%; [] if there is none. (2) qual_tailwind: [{\"what\", "
+    "\"kind\": industry|product|regulatory|management|capital, \"date\" (YYYY-MM-DD), \"source\" (a "
+    "filing or URL)}]: at least one dated shift; [] if none. (3) not_priced: {\"what\", \"implied\", "
+    "\"actual\", \"better\": \"higher\"|\"lower\", \"method\", \"source\"}: ONE number that shows the "
+    "market has not priced the tailwind, e.g. the reverse DCF implies 3% growth and the trend is 9% "
+    "-> {\"what\": \"revenue growth\", \"implied\": 0.03, \"actual\": 0.09, \"better\": \"higher\", "
+    "\"method\": \"reverse DCF\"}; null if you cannot show one. A pick also needs base >= 1.5x price "
+    "and bear >= 0.75x price (a catalyst name base >= 2x). Never stretch a number to pass: a name that "
+    "fails is 'researched, not a pick', which is a fine and useful outcome. `as_of` is TODAY's date "
+    "(the day this research was done), not the date of the last price."
+)
+
+
 def research_prompt(tk):
     tk = tk.upper()
     return (
@@ -507,14 +543,14 @@ def research_prompt(tk):
         f"~/Stocks/OmniAB-OABI/analysis/lenses.json so the dashboard renders it, WITH the v0.3 verdict fields in "
         f"`overall` per EVALUATION-FRAMEWORK.md §Verdict: verdict (Buy now | Buy below | Follow | Pass), bar "
         f"(catalyst | compounder, with one clause why), buy_below (from the bar's formula — base/2 for catalyst, "
-        f"min(base/1.30, bear/0.75) for compounder; null ONLY for a Pass, naming the failed gate), bear/base/bull "
+        f"min(base/1.5, bear/0.75) for compounder (v0.4); null ONLY for a Pass, naming the failed gate), bear/base/bull "
         f"per share, price and as_of the verdict was struck at, and signal = the verdict text plus the price for "
         f"Buy below (e.g. 'Buy below $40'); 'Neutral' is retired — a verdict without buy_below is a Pass with a "
         f"named failed gate, nothing else; and the three EDGE fields in `overall` (EVALUATION-FRAMEWORK.md "
         f"§Verdict — the decision plane on /dip/options reads them): edge (one sentence — the mechanism by which "
         f"we might be right where the market is not, never 'it screens cheap'), why_dark (who is not looking and "
         f"why, in words, or 'not dark: <why>'), what_brings_light (the event, dated if possible, that would make "
-        f"the market see it); plus analysis/card.json "
+        f"the market see it); {PICK_FIELDS} Plus analysis/card.json "
         f"(the one-page thesis card, same schema as OmniAB-OABI/analysis/card.json — thesis sentence, state, "
         f"now/later actions, milestones, ladder, kill triggers; 2-4 items per list). Be honest, argue both "
         f"sides, and report gaps plainly — this informs David's decision, it is not a pitch. "
@@ -792,7 +828,7 @@ def update_prompt(tk, folder, report_date):
         f"3. **Valuation delta** — bear/base/bull revisions only if warranted, with the changed assumption named;\n"
         f"4. **Action** — evaluate against the trade-playbook's pre-defined triggers (sell ladder, thesis-break, "
         f"add conditions) and state specifically: hold / add (size) / trim (size) / exit — plus validity window "
-        f"and stale-condition (absolute dates); and RE-SCORE under EVALUATION-FRAMEWORK.md §Verdict (v0.3): name "
+        f"and stale-condition (absolute dates); and RE-SCORE under EVALUATION-FRAMEWORK.md §Verdict (v0.4): name "
         f"the bar (catalyst | compounder) and why, show the arithmetic for buy_below from this update's "
         f"bear/base/bull at today's price, and state the verdict (Buy now | Buy below $X | Follow | Pass);\n"
         f"5. **Next catalysts** — dated and verified (state how verified).\n"
@@ -809,7 +845,7 @@ def update_prompt(tk, folder, report_date):
         f"bear, base, bull, price, as_of, signal = verdict text plus price for Buy below, confidence, summary, and the "
         f"edge fields edge / why_dark / what_brings_light per EVALUATION-FRAMEWORK.md §Verdict — write them if the "
         f"dossier predates them, keep them if unchanged) and "
-        f"update the lenses if the read changed; prepend a line "
+        f"update the lenses if the read changed. {PICK_FIELDS} Then prepend a line "
         f"'> **Updated {today}** — see [update-{today}.md](updates/update-{today}.md)' under the title of "
         f"FINAL-REPORT.md; and update this ticker's next_catalyst in ~/Stocks/_engine/config/positions.json "
         f"if it changed. Be honest — if nothing material changed, say so in one page and stop (but still "
