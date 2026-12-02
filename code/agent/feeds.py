@@ -874,10 +874,43 @@ def _resolve_reg_effectiveness(rows, cap=20):
     return kept
 
 
-def special_situations(days=10):
-    ticker_by_cik = {int(c): t for t, c in cik_map().items()}
-    out = {"sc13d": [], "spins": [], "delistings": [], "reg_effective": [], "n14": []}
-    seen = set()
+# Handover lane stocks-feeds-radar (David 2026-11-25 "go for both"; carried out 2026-12-02,
+# memo sweep-stocks-reopened-held-items): the Data Desk's data-desk/filings_radar holds the
+# same RADAR_FORMS rows from the daily form index (138/138 accessions at parity), so the
+# radar reads it by catalog id instead of downloading ten form.idx files every 30 minutes.
+# The resolvers below, their header fetches and their caches are unchanged. The old download
+# loop stays only as the fallback when the desk file is unreadable or stale by its owner's rule.
+DESK_RADAR_ID = "data-desk/filings_radar"
+
+
+def _desk_radar_rows(days):
+    """The radar rows of the most recent `days` index days, in the legacy row shape
+    (form, company, cik unpadded, date YYYYMMDD, url), or None when the desk can't be used."""
+    import boxdata
+    if not boxdata.fresh(DESK_RADAR_ID):
+        return None
+    rows = boxdata.read(DESK_RADAR_ID, default=None)
+    if not isinstance(rows, list) or not rows:
+        return None
+    dates = sorted({r.get("index_date") for r in rows if r.get("index_date")}, reverse=True)[:days]
+    keep = set(dates)
+    out = []
+    for r in rows:
+        if r.get("index_date") not in keep or r.get("form") not in RADAR_FORMS:
+            continue
+        try:
+            cik = str(int(r["cik"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({"form": r["form"], "company": r.get("company") or "", "cik": cik,
+                    "date": (r.get("date_filed") or r["index_date"]).replace("-", ""),
+                    "url": r.get("url") or ""})
+    return [r for r in out if r["url"]]
+
+
+def _edgar_radar_rows(days):
+    """Fallback: the radar rows straight from EDGAR's daily form.idx (the pre-handover path)."""
+    rows = []
     d = dt.date.today()
     fetched = 0
     while fetched < days:
@@ -889,22 +922,35 @@ def special_situations(days=10):
                 if r.status_code == 200:
                     for line in r.text.splitlines():
                         row = _parse_idx_line(line)
-                        if not row:
-                            continue
-                        key = (row["form"], row["url"].rsplit("/", 1)[-1])
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        try:
-                            row["ticker"] = ticker_by_cik.get(int(row["cik"]))
-                        except ValueError:
-                            row["ticker"] = None
-                        out[RADAR_FORMS[row["form"]]].append(row)
+                        if row:
+                            rows.append(row)
             except Exception:
                 pass
             fetched += 1
             time.sleep(0.15)
         d -= dt.timedelta(days=1)
+    return rows
+
+
+def special_situations(days=10):
+    ticker_by_cik = {int(c): t for t, c in cik_map().items()}
+    out = {"sc13d": [], "spins": [], "delistings": [], "reg_effective": [], "n14": []}
+    seen = set()
+    rows = _desk_radar_rows(days)
+    source = DESK_RADAR_ID
+    if rows is None:
+        rows, source = _edgar_radar_rows(days), "EDGAR form.idx (fallback: desk file stale or unreadable)"
+    print(f"radar source: {source} · {len(rows)} rows")
+    for row in rows:
+        key = (row["form"], row["url"].rsplit("/", 1)[-1])
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            row["ticker"] = ticker_by_cik.get(int(row["cik"]))
+        except ValueError:
+            row["ticker"] = None
+        out[RADAR_FORMS[row["form"]]].append(row)
     # scout.py-172: the [:60] cap below drops any channel that collected more than 60
     # rows over the window with NO count of what it dropped — a channel running hot
     # (a busy 13D week, a cluster of index deletions) silently lost the tail with
