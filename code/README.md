@@ -62,6 +62,7 @@ gathering.
 | [`valuation/xbrlfacts.py`](valuation/xbrlfacts.py) | 235 | The layer beneath it: which facts the regulator's API actually serves, which it silently omits, and why a precise tag must beat a general one when both exist. |
 | [`valuation/query.py`](valuation/query.py) | 85 | Compute against a card with provenance printed — so an analyst can check the arithmetic and see which filed fact each input came from. |
 | [`edgar_identity.py`](edgar_identity.py) | 76 | Small, but it is the shape of a lesson: ten modules had hardcoded the same regulator-required contact string. It now resolves from config with a **hard failure if absent** — no silent generic fallback, because an unidentified request gets you blocked and a fetch pipeline that quietly degrades to "blocked" is the exact silent-failure mode this project keeps designing out. |
+| [`argvguard.py`](argvguard.py) | 96 | The one argument check every runnable script shares: a command or flag the script does not know is **exit 2 with a usage line, never the live job**, and `--dry-run` reads as `--dry`. It exists because a misspelt dry-run flag once fell through to the real run and rewrote a queue. `fincard.py` imports it for its command line. |
 
 _Read `dossier.py` for the guardrail, `bench.py` for the queue, `roster.py` for the idea
 that documentation which cannot be checked is documentation that will lie to you._

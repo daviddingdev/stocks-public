@@ -677,6 +677,10 @@ def run(dry=False):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ENGINE))
+    from argvguard import check_argv   # an unknown argument is exit 2, never the live run
+    sys.argv[1:] = check_argv(sys.argv[1:], {"run": {"--dry": 0}, "test": {}, "test-push": {}},
+                              prog="triggers.py")
     if sys.argv[1:2] == ["test-push"]:
         push(cfg()["ntfy_topic"], "Stocks · test", "Trigger engine connected — this is what alerts will look like.")
         print("test push sent to topic:", cfg()["ntfy_topic"])

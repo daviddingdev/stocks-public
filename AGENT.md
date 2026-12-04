@@ -1,8 +1,13 @@
 # The autonomous book
 
 Alongside the research book — where every decision is a human's — a small carved-out
-account is operated end-to-end by an agent under a written mandate. It exists to answer
+account was operated end-to-end by an agent under a written mandate. It existed to answer
 one question: **does a process hold up when nobody is checking each step?**
+
+**Status: wound down in November 2026.** The agent stack (trigger engine, event trader,
+overnight staff) was stopped; what remains is a monthly session that keeps idle cash in
+short-term Treasuries. The design below was kept with a restart runbook, because the plan is
+to come back to it.
 
 _No positions, sizes or performance here; this is the operating design._
 

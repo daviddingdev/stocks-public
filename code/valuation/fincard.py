@@ -3481,12 +3481,12 @@ def _manual_cli(a):
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:]
-    if not a:
-        sys.exit("usage: fincard.py TICKER [--cik N] [--out FILE]\n"
-                  "       fincard.py manual TICKER FIELD VALUE --period-end YYYY-MM-DD "
-                  "--quote Q --doc D [--period P] [--formula F]\n"
-                  "       fincard.py wrds-check TICKER [--dry]")
+    from argvguard import check_argv, POS   # an unknown argument is exit 2 (ENGINE is on the path)
+    a = check_argv(sys.argv[1:], {
+        "manual": {POS: 3, "--period-end": 1, "--quote": 1, "--doc": 1, "--period": 1, "--formula": 1},
+        "wrds-check": {POS: 1, "--dry": 0},
+        "*": {"--cik": 1, "--out": 1},          # fincard.py TICKER [--cik N] [--out FILE]
+    }, prog="fincard.py")
     if a[0] == "manual":
         _manual_cli(a)
         sys.exit(0)

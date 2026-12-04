@@ -105,6 +105,19 @@ sequenceDiagram
   J-->>J: report only what survived
 ```
 
+## What runs every day
+
+- **A buy-price watch.** Every name held carries a researched buy price. Code checks each
+  quote against it, the local model writes the note, and a crossing files a re-price or a
+  fresh teardown for a frontier-model session, inside a daily budget.
+- **A new-name funnel.** A nightly radar on code and the local model, no frontier tokens,
+  feeds one weekly pick-list session. A name becomes a pick only if it passes four tests
+  checked in code: the base case is well above the price, and there are quantitative and
+  qualitative tailwinds the price does not reflect. The bar is "only the best", not "a list".
+- **One intake, read by id.** Filings come from the box's shared data desk by catalog id
+  instead of each feed parsing the regulator's index itself.
+- **A short morning note** of the few names worth a mention, written by code.
+
 ## Guardrails enforced by code, not by prompt
 
 - A claimed contradiction must carry a **verbatim quote that actually appears in the
@@ -115,21 +128,27 @@ sequenceDiagram
   rather than a night.
 - Reconciliation between what the system believes and what the account actually holds,
   after every session, with an alarm on any unresolved difference.
+- Frontier-model time is rationed: routine upkeep runs on the local model, and a frontier
+  session is spent only on a decision.
+- Every runnable script refuses an argument it does not know (exit 2), so a mistyped
+  dry-run flag can never start the live job.
 
 ## Two books, one rule
 
-The engine serves a research book where **every decision is a human's**, and a small
-carve-out where an agent operates autonomously under a written mandate — pre-trade memo
-before any order, preview before place, every decision journalled. The carve-out exists to
-test whether the process holds when nobody is checking each step; it does not loosen the
-rule on the main book, and the two never share a code path.
+The engine serves a research book where **every decision is a human's**. For a while it also
+ran a small carve-out where an agent traded on its own under a written mandate (pre-trade memo
+before any order, preview before place, every decision journalled), to test whether the
+process held when nobody checked each step. That experiment was wound down in November 2026;
+the design and a restart runbook were kept. It never loosened the rule on the main book, and
+the two never shared a code path.
 
 ## Read next
 
 - **[METHOD.md](METHOD.md)** — how a name gets from "something looks odd" to a decision,
   and the rules that stop the process fooling itself. The code is downstream of these.
-- **[AGENT.md](AGENT.md)** — the autonomous carve-out: its non-negotiables, and the
-  org-chart design that has free overnight staff prepare the expensive session's desk.
+- **[AGENT.md](AGENT.md)** — the autonomous carve-out (wound down, kept for a restart): its
+  non-negotiables, and the org-chart design that had free overnight staff prepare the
+  expensive session's desk.
 - **[`code/`](code/)** — thirteen components, ~3,200 lines, copied verbatim from the
   private repo and **re-copied automatically every day**, so this tracks what actually
   runs rather than what I remembered to paste. See [`code/README.md`](code/README.md).
