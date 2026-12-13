@@ -2613,6 +2613,46 @@ def _pending_subscriptions(st, qp, aids, held, room, days=150):
     return out if sum(g["value"] for g in out) <= room + max(100.0, 0.01 * room) else []
 
 
+_MMF_RATE = re.compile(r"FOR\s+([A-Z]{3})\s+@\s+VARIOUS RATES FROM\s+([0-9.]+)%", re.I)
+
+
+def _mmf_yield_from_activities(rows, tickers):
+    """The money-market fund's yield as the broker paid it (thesis memo 2026-12-13: the two books
+    hold the same VHPXX and stated 4.3% vs 3.5%; the 4.3 was this file's default, never a fact).
+    BROKERA's monthly DIVIDEND row reads "FOR NOV @ VARIOUS RATES FROM 0.0098105% TO 0.0297560%": the
+    low end is one day's rate (the high end is a Friday's three days), so ×365 is the simple
+    annual yield. Newest such row wins → {mmf_yield, mmf_yield_date, mmf_yield_source} or None."""
+    best = None
+    for r in rows or []:
+        s = r.get("symbol") or {}
+        sym = str((s.get("symbol") if isinstance(s, dict) else s) or "").upper()
+        if sym not in tickers or str(r.get("type") or "").upper() != "DIVIDEND":
+            continue
+        m = _MMF_RATE.search(str(r.get("description") or ""))
+        d = str(r.get("trade_date") or r.get("settlement_date") or "")[:10]
+        if not m or not d:
+            continue
+        daily = float(m.group(2)) / 100
+        if not 0 < daily < 0.001:  # > ~36%/yr is a parse error, not a money fund
+            continue
+        if best is None or d > best["mmf_yield_date"]:
+            best = {"mmf_yield": round(daily * 365, 4), "mmf_yield_date": d,
+                    "mmf_yield_source": f"{sym} dividend paid {d} for {m.group(1).upper()}: "
+                                        f"daily rate {m.group(2)}% × 365 (broker activity feed)"}
+    return best
+
+
+def _mmf_yield(st, qp, aids, tickers):
+    rows = []
+    for aid in aids:
+        try:
+            act = st.account_information.get_account_activities(query_params=qp, path_params={"accountId": aid}).body
+            rows += act if isinstance(act, list) else (act or {}).get("data", []) or []
+        except Exception:
+            continue
+    return _mmf_yield_from_activities(rows, set(tickers))
+
+
 def _sync_accounts(st, qp, accts, bdir, watch, funds=None, subscriptions=False):
     """Pull one BOOK's accounts into <bdir>/account.json + positions.json. Split out of
     st_sync 2026-09-11 when the DIP Venture account joined the same AggregatorA user:
@@ -2700,7 +2740,9 @@ def _sync_accounts(st, qp, accts, bdir, watch, funds=None, subscriptions=False):
         base = re.split(r"\s*·\s*marked\b", acct.get("structured_note_label", ""))[0]
         acct["structured_note_label"] = (base or "Structured note") + (
             f" · marked {note_mark:.2f} live {now_et.strftime('%b %-d')}" if note_mark else "")
-    acct.setdefault("mmf_yield", 0.043)
+    if acct["mmf_holdings"] and accts:
+        acct.update(_mmf_yield(st, qp, [a.get("id") for a in accts], acct["mmf_holdings"]) or {})
+    acct.setdefault("mmf_yield", 0.043)  # no dividend row yet: a stated guess, and no mmf_yield_date says so
     (bdir / "account.json").write_text(json.dumps(acct, indent=2))
     cur = _jread("positions.json", {})
     for tk in acct["mmf_holdings"]:
