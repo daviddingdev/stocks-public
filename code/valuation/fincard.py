@@ -239,6 +239,19 @@ INSTANT = {
     "lt_investments": ["LongTermInvestments", "MarketableSecuritiesNoncurrent",
                        "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
                        "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"],
+    # NET-CASH EXTRAS (memo fincard-net-cash-misses-deposits, CLBT 2026-12-16): net_cash was
+    # cash + st_investments only, and CLBT's 20-F carries 161,049K of short-term bank deposits
+    # (tagged DepositsAssetsCurrent) and 97,959K of non-current marketable securities beside
+    # them — card 269.1M vs a filed ~535.0M at 2025-12-31. lt_investments cannot be reused:
+    # LongTermInvestments (its first alternate) is often an equity-method or strategic stake.
+    # Only the marketable/AFS non-current tags count. DepositsAssetsCurrent is by its us-gaap
+    # definition a SECURITY deposit; it counts only with evidence it is bank money (see
+    # _net_cash_extras). The non-current DepositsAssets tag is not mapped: in practice it is
+    # lease and utility deposits.
+    "lt_securities": ["MarketableSecuritiesNoncurrent",
+                      "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+                      "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"],
+    "deposits": ["DepositsAssetsCurrent"],
     # SYY captions the line "Accounts receivable, less allowances" (5,755M at 2026-03-28)
     # and tags it AccountsNotesAndLoansReceivableNetCurrent; ReceivablesNetCurrent last
     # filed in 2011 and read as a retired tag.
@@ -822,6 +835,86 @@ def resolve_cik(tk, override=None):
 
 def _days(a, b):
     return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
+
+
+# st_investments tags that can be a TOTAL (current + non-current): with one of these as the
+# current figure, adding lt_securities would count the non-current part twice
+_STI_MAYBE_TOTAL = {"AvailableForSaleSecuritiesDebtSecurities", "TradingSecurities",
+                    "MarketableSecurities"}
+# "other" debt buckets: an issuer may tag a whole debt line this way (XYZ), but CLBT tags its
+# "other long-term liabilities" line with OtherLongTermDebtNoncurrent in 6-Ks only, never on a
+# 20-F balance sheet, and says "We do not have any credit facilities" (memo 2026-12-16)
+OTHER_BUCKET_DEBT = {"OtherLongTermDebtNoncurrent", "OtherLongTermDebtCurrent"}
+
+
+def _deposit_interest_evidence(gaap, asof, max_days=400):
+    """The newest positive interest income on deposits with banks ending within ~a year of
+    the balance sheet, or None. It is what turns DepositsAssetsCurrent (a security deposit,
+    by the tag's definition) into bank money: a security deposit earns no interest line."""
+    rows = [r for r in ((gaap.get("InterestIncomeDepositsWithFinancialInstitutions") or {})
+                        .get("units", {}).get("USD") or [])
+            if r.get("end") and (r.get("val") or 0) > 0 and abs(_days(r["end"], asof)) <= max_days]
+    return max(rows, key=lambda r: (r["end"], r.get("filed") or "")) if rows else None
+
+
+def _net_cash_extras(F, gaap, stale=()):
+    """Liquid assets beside cash and st_investments that belong in net cash: non-current
+    marketable securities, and current bank deposits when the issuer earns interest on them.
+    Each counts only off the SAME balance sheet as cash (the FOXXW mixed-date lesson).
+    Returns (amount, formula parts, flags)."""
+    ca = (F.get("cash") or {}).get("asof")
+    total, parts, flags = 0.0, [], []
+    if not ca:
+        return total, parts, flags
+    for name in ("lt_securities", "deposits"):
+        f = F.get(name) or {}
+        v = f.get("value")
+        if name in stale or not v:
+            continue
+        if f.get("asof") != ca:
+            flags.append(f"{name.upper()} OFF-DATE: {v:,.0f} ({f.get('tag')}) is dated "
+                         f"{f.get('asof')}, not the {ca} balance sheet cash comes from — "
+                         f"EXCLUDED from net_cash (mixed-date sum).")
+            continue
+        if name == "lt_securities" and (F.get("st_investments") or {}).get("tag") in _STI_MAYBE_TOTAL:
+            flags.append(f"LT_SECURITIES NOT ADDED: {v:,.0f} ({f.get('tag')}) left out of "
+                         f"net_cash because st_investments is "
+                         f"{F['st_investments']['tag']}, which can already include the "
+                         f"non-current part.")
+            continue
+        if name == "deposits":
+            ev = _deposit_interest_evidence(gaap, ca)
+            if not ev:
+                flags.append(f"DEPOSITS NOT ADDED: {v:,.0f} (DepositsAssetsCurrent at {ca}) is "
+                             f"a security deposit by the tag's definition and the issuer reports "
+                             f"no interest income on bank deposits — left out of net_cash. If "
+                             f"the balance sheet calls it bank deposits, net cash is understated "
+                             f"by up to that much.")
+                continue
+            f["note"] = (f"counted in net_cash as bank deposits: the issuer reports "
+                         f"InterestIncomeDepositsWithFinancialInstitutions {ev['val']:,.0f} "
+                         f"for the period ending {ev['end']}")
+        total += v
+        parts.append(f"{name} {v:,.0f}")
+    return total, parts, flags
+
+
+def _quarantine_other_bucket_debt(F, bs_date):
+    """A debt figure from an 'other' bucket tag that is NOT on the balance sheet the card
+    reads (bs_date) is excluded like a stale tag: it then goes to the filing rescue and the
+    zero-proof, and stays loudly UNKNOWN if neither settles it. Returns the names marked.
+    Only the other bucket: a real debt tag dated before the balance sheet (APP's annual-only
+    finance leases) is kept, because dropping debt is the direction that flatters."""
+    marked = []
+    for n in ("debt_lt", "debt_current"):
+        f = F.get(n) or {}
+        if (f.get("STALE") or f.get("tag") not in OTHER_BUCKET_DEBT or not f.get("asof")
+                or not bs_date or f["asof"] >= bs_date):
+            continue
+        f["STALE"] = (f"off-date 'other' debt bucket: {f['tag']} last at {f['asof']}, not on "
+                      f"the {bs_date} balance sheet — not proof of borrowing")
+        marked.append(n)
+    return marked
 
 
 def senior_preferred(F):
@@ -2207,9 +2300,15 @@ def build(tk, cik_override=None):
             if n in DISPLAY_ONLY:
                 F[n]["not_used"] = ("stale, and no derived value reads it — recorded rather "
                                     "than flagged (see DISPLAY_ONLY in fincard.py)")
+            elif n in ("lt_securities", "deposits"):
+                # a retired asset tag can only leave net cash LOWER, the safe direction
+                F[n]["not_used"] = "stale — left out of net_cash, recorded rather than flagged"
             else:
                 card["flags"].append(f"{n}: STALE ({F[n]['STALE']}) — excluded from derived values")
             stale_instant.add(n)
+    for n in _quarantine_other_bucket_debt(F, inst_newest):
+        card["flags"].append(f"{n}: STALE ({F[n]['STALE']}) — excluded from derived values")
+        stale_instant.add(n)
 
     # Before accepting "missing" or "stale" as the answer, read the filing. One HTTP fetch,
     # and only when something is actually unresolved.
@@ -2404,8 +2503,12 @@ def build(tk, cik_override=None):
                 f"reorganization — wait for a post-emergence balance sheet (fincard.py-235). "
                 f"Use market_cap, pe and price_over_book instead.")
         else:
-            put("net_cash", cash + sti - dlt - dcur,
-                f"cash {cash:,.0f} + st_investments {sti:,.0f} - total_debt {dlt + dcur:,.0f}",
+            _xtra, _xparts, _xflags = _net_cash_extras(F, gaap, stale_instant)
+            card["flags"].extend(_xflags)
+            put("net_cash", cash + sti + _xtra - dlt - dcur,
+                f"cash {cash:,.0f} + st_investments {sti:,.0f}"
+                + "".join(f" + {p}" for p in _xparts)
+                + f" - total_debt {dlt + dcur:,.0f}",
                 f"as of {F['cash'].get('asof')}"
                 + (stale_debt + " NET CASH UNRELIABLE until the current debt tag is found"
                    if stale_debt else ""))
