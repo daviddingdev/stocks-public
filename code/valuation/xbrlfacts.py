@@ -75,10 +75,14 @@ _INSTANT = re.compile(r'<(?:\w+:)?instant>\s*([\d-]+)\s*</(?:\w+:)?instant>')
 _START = re.compile(r'<(?:\w+:)?startDate>\s*([\d-]+)\s*</(?:\w+:)?startDate>')
 _END = re.compile(r'<(?:\w+:)?endDate>\s*([\d-]+)\s*</(?:\w+:)?endDate>')
 _MEMBER = re.compile(r'explicitMember')
+_MEMBER_PAIR = re.compile(r'<(?:\w+:)?explicitMember[^>]*dimension="([^"]+)"[^>]*>\s*([^<\s]+)\s*<')
 
 
 def contexts(raw):
-    """{context_id: {instant|start|end, dimensional: bool}} for every context in a filing."""
+    """{context_id: {instant|start|end, dimensional: bool, members}} for every context in a
+    filing. `members` is a sorted tuple of "axis=member" strings (empty when consolidated):
+    two facts about the same instrument share it even when their dates differ, which is how
+    fincard pairs a warrant class's exercise price with its count (2026-12-17)."""
     out = {}
     for cid, body in _CTX_BLOCK.findall(raw):
         inst = _INSTANT.search(body)
@@ -86,7 +90,8 @@ def contexts(raw):
         out[cid] = {"instant": inst.group(1) if inst else None,
                     "start": st.group(1) if st else None,
                     "end": en.group(1) if en else None,
-                    "dimensional": bool(_MEMBER.search(body))}
+                    "dimensional": bool(_MEMBER.search(body)),
+                    "members": tuple(sorted(f"{d}={m}" for d, m in _MEMBER_PAIR.findall(body)))}
     return out
 
 
@@ -176,7 +181,8 @@ def facts(cik, acc=None):
         out.append({"ns": ns, "tag": tag, "value": v, "number": num,
                     "context": cid, "unit": unit.group(1) if unit else "",
                     "instant": c.get("instant"), "start": c.get("start"), "end": c.get("end"),
-                    "dimensional": c.get("dimensional", False)})
+                    "dimensional": c.get("dimensional", False),
+                    "members": c.get("members", ())})
     return out
 
 

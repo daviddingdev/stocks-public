@@ -1953,6 +1953,195 @@ def _zero_proof(card, F, names, gaap, tol=0.01):
     return proven
 
 
+# ------------------------------------------------------------------ basis change
+# A reverse acquisition (or a de-SPAC, or a common-control combination) keeps the
+# registrant's CIK but swaps the company behind it: the first filing after closing restates
+# every prior period as the ACCOUNTING ACQUIRER's. companyfacts keeps both histories under
+# one CIK, so a TTM built from it adds the old company's quarters to the new one's. HOS
+# (memo fincard-reverse-acquisition-and-penny-warrants, 2026-12-16): Helix is the
+# registrant, Legacy Hornbeck the accounting acquirer from 2026-09-01; TTM net income came
+# out −172.2M = Helix FY25 − Hornbeck 9M25 + Helix H1-26 + Q3, a "Q4-2025" of −95.8M that
+# no company ever reported. Reported 9M-2026 was −55.5M.
+#
+# The tell is in the XBRL itself, no text fetch needed: the restating filing prints the
+# prior year-end balance sheet again, and its total assets no longer match what was
+# originally filed for that date (HOS 2025-12-31: 2,615,904,000 in the FY25 10-K,
+# 1,152,787,000 in the Q3-26 10-Q). A discontinued-operations reclass moves assets between
+# lines but leaves the total alone, and error restatements are small, so a >20% change in
+# a prior total is a change of company. On a hit only facts filed on or after the restating
+# filing are read, so every figure is on the new basis even when that leaves no TTM yet.
+BASIS_CHANGE_MIN = 0.20
+BASIS_FLAG_DAYS = 450      # after this the old history has aged off every TTM anyway
+
+
+def _basis_restatement(gaap, min_change=BASIS_CHANGE_MIN):
+    """The newest periodic filing that restated a prior total-assets figure by more than
+    `min_change`, as {filed, form, accn, period_end, original, original_filed, restated},
+    or None. Compares each restatement to the FIRST periodic value filed for that date."""
+    rows = [r for r in ((gaap.get("Assets") or {}).get("units") or {}).get("USD", [])
+            if r.get("end") and r.get("val") and r.get("filed")
+            and _form_rank(r.get("form")) == 0]
+    by_end = {}
+    for r in rows:
+        by_end.setdefault(r["end"], []).append(r)
+    hits = []
+    for end, rs in by_end.items():
+        rs.sort(key=lambda r: r["filed"])
+        orig = rs[0]
+        for r in rs[1:]:
+            ratio = r["val"] / orig["val"]
+            if any(abs(ratio * k - 1) < 0.02 for k in (1e-6, 1e-3, 1e3, 1e6)):
+                continue    # a units typo (SHOE 2013: 433,602 then 433,602,000), not a new company
+            if r["filed"] > orig["filed"] and abs(ratio - 1) > min_change:
+                hits.append((r, orig))
+                break
+    if not hits:
+        return None
+    r, orig = max(hits, key=lambda h: h[0]["filed"])
+    return {"filed": r["filed"], "form": r.get("form"), "accn": r.get("accn"),
+            "period_end": r["end"], "concept": "Assets", "original": orig["val"],
+            "original_filed": orig["filed"], "restated": r["val"]}
+
+
+def _since_filed(ns_facts, cutoff):
+    """A companyfacts namespace ({tag: {units: {unit: rows}}}) keeping only rows filed on
+    or after `cutoff`. Tags left with no rows drop out, so a tag only the old company used
+    cannot supply a figure."""
+    out = {}
+    for tag, body in (ns_facts or {}).items():
+        units = {u: [r for r in rows if (r.get("filed") or "") >= cutoff]
+                 for u, rows in (body.get("units") or {}).items()}
+        units = {u: rows for u, rows in units.items() if rows}
+        if units:
+            out[tag] = {**body, "units": units}
+    return out
+
+
+# ------------------------------------------------------------------ penny warrants
+# Warrants at a nominal strike (pre-funded warrants, HOS's Jones Act warrants at $0.00001)
+# are shares in all but name: they sit in basic EPS and cost nothing to exercise, but the
+# cover-page share count leaves them out. HOS's dei count 221,971,035 missed 103,637,456 of
+# them, so market cap read $1.19B against $1.75B — the flattering direction. Two ways to
+# find them in the issuer's own filing (companyfacts carries neither):
+#   A. the filer's own total of common plus warrants (hos:CommonStockAndClassOfWarrant-
+#      OrRightOutstanding = 325,608,491 at 2026-09-30), adopted as stated;
+#   B. a warrant class whose exercise price is under PENNY_STRIKE, or whose member is
+#      named pre-funded, and the count tagged for that same class.
+# Adopting a count that is too high can only make the stock look dearer, the safe side.
+PENNY_STRIKE = 0.01
+_WARRANT_PRICE_TAGS = ("ClassOfWarrantOrRightExercisePriceOfWarrantsOrRights1",
+                       "ClassOfWarrantOrRightExercisePriceOfWarrantsOrRights")
+_WARRANT_OUT_TAG = "ClassOfWarrantOrRightOutstanding"
+_WARRANT_CALLED_TAG = "ClassOfWarrantOrRightNumberOfSecuritiesCalledByWarrantsOrRights"
+_COMBINED_VETO = ("exercis", "weighted", "issuable", "antidilut", "excluded", "price",
+                  "ratio", "authorized", "reserved")
+
+
+def _combined_count_tag(tag):
+    t = tag.lower()
+    return ("warrant" in t and "outstanding" in t
+            and ("commonstock" in t or "sharesoutstanding" in t)
+            and not any(v in t for v in _COMBINED_VETO))
+
+
+def _penny_warrant_shares(fs, shares_out, bs_date):
+    """(economic share count, detail) from a filing's facts, or (None, reason-or-None).
+    Only facts dated within 45 days before the balance sheet or later are read."""
+    if not shares_out or not bs_date:
+        return None, None
+
+    def near(f):
+        return bool(f.get("instant")) and _days(f["instant"], bs_date) <= 45
+
+    # A. the filer's own common-plus-warrants total
+    tot = [f for f in fs if f.get("number") and not f.get("dimensional") and near(f)
+           and "share" in (f.get("unit") or "").lower() and _combined_count_tag(f["tag"])
+           and shares_out < f["number"] <= 3 * shares_out]
+    if tot:
+        newest = max(f["instant"] for f in tot)
+        at = [f for f in tot if f["instant"] == newest]
+        vals = sorted({f["number"] for f in at})
+        if len(vals) > 1:
+            return None, (f"AMBIGUOUS — {len(vals)} common-plus-warrant totals at {newest} "
+                          f"({', '.join(f'{v:,.0f}' for v in vals)})")
+        f = at[0]
+        return int(vals[0]), {"method": "filer total", "tag": f"{f['ns']}:{f['tag']}",
+                              "asof": newest, "warrant_shares": int(vals[0] - shares_out)}
+
+    # B. penny or pre-funded classes, paired with their count by the class's members
+    penny = {}
+    for f in fs:
+        m = tuple(f.get("members") or ())
+        if not m:
+            continue
+        if f["tag"] in _WARRANT_PRICE_TAGS and f.get("number") is not None:
+            penny.setdefault(m, []).append(f["number"])
+        elif any("prefunded" in x.lower().replace("-", "").replace("_", "") for x in m):
+            penny.setdefault(m, [])
+    classes, seen_vals = [], set()
+    for m, prices in penny.items():
+        if prices and max(prices) >= PENNY_STRIKE:
+            continue
+
+        def newest(tag):
+            c = [f for f in fs if f["tag"] == tag and tuple(f.get("members") or ()) == m
+                 and f.get("number") and near(f)]
+            return max(c, key=lambda f: f["instant"])["number"] if c else None
+        n_out, n_called = newest(_WARRANT_OUT_TAG), newest(_WARRANT_CALLED_TAG)
+        if n_called and n_called >= 1000:
+            sh = n_called                      # the class's total underlying shares
+        elif n_out:
+            sh = n_out * (n_called if n_called else 1)   # a small 'called' is per warrant
+        else:
+            continue
+        if sh in seen_vals:                    # one class tagged under two member sets
+            continue
+        seen_vals.add(sh)
+        classes.append({"members": list(m), "shares": int(sh),
+                        "strike": min(prices) if prices else "pre-funded (no price tagged)"})
+    if not classes:
+        return None, None
+    extra = sum(c["shares"] for c in classes)
+    if extra > 3 * shares_out:
+        return None, (f"IMPLAUSIBLE — {extra:,.0f} penny-warrant shares against "
+                      f"{shares_out:,.0f} outstanding")
+    return int(shares_out + extra), {"method": "penny classes", "classes": classes,
+                                     "warrant_shares": int(extra)}
+
+
+def _penny_gate(gaap, basis, shares_out, bs_date):
+    """Is the filing worth fetching for warrants? Yes after a basis change, when the issuer
+    tags warrants at all in the last ~400 days, or when basic weighted shares already run
+    above the cover count (penny warrants sit in basic EPS)."""
+    if basis:
+        return True
+    for tag, body in gaap.items():
+        if tag.startswith("ClassOfWarrantOrRight") or \
+                tag == "IncrementalCommonSharesAttributableToCallOptionsAndWarrants":
+            for rows in (body.get("units") or {}).values():
+                if any(r.get("end") and _days(r["end"], bs_date) <= 400 for r in rows):
+                    return True
+    basic = [r for r in ((gaap.get("WeightedAverageNumberOfSharesOutstandingBasic") or {})
+                         .get("units") or {}).get("shares", [])
+             if r.get("start") and r.get("end") and 75 <= _days(r["start"], r["end"]) <= 100]
+    if basic and shares_out:
+        b = max(basic, key=lambda r: (r["end"], r.get("filed") or ""))
+        if _days(b["end"], bs_date) <= 120 and b["val"] > shares_out * 1.02:
+            return True
+    return False
+
+
+def _latest_filing_facts(cik):
+    """(accession, form, filed, facts) of the latest 10-Q/10-K instance."""
+    import sys as _s, pathlib as _p
+    _s.path.insert(0, str(_p.Path(__file__).resolve().parent))
+    import xbrlfacts as X
+    acc, form, fdate, _doc = X.latest_filing(cik)
+    if not acc:
+        return None, None, None, []
+    return acc, form, fdate, X.facts(cik, acc)
+
+
 def build(tk, cik_override=None):
     tk = tk.upper()
     cik = resolve_cik(tk, cik_override)
@@ -1968,6 +2157,25 @@ def build(tk, cik_override=None):
             "figures": {}, "series": {}, "derived": {}, "valuation": {},
             "cross_checks": {}, "flags": []}
     F, S = card["figures"], card["series"]
+
+    # BASIS CHANGE (reverse acquisition, de-SPAC, common-control combination): read only
+    # what was filed on the new company's basis. See _basis_restatement.
+    basis = _basis_restatement(gaap)
+    if basis:
+        card["basis_change"] = basis
+        gaap, dei = _since_filed(gaap, basis["filed"]), _since_filed(dei, basis["filed"])
+        if _days(basis["filed"], now[:10]) <= BASIS_FLAG_DAYS:
+            card["flags"].append(
+                f"BASIS CHANGE: the {basis['form']} filed {basis['filed']} restated total assets "
+                f"at {basis['period_end']} from {basis['original']:,.0f} (as first filed "
+                f"{basis['original_filed']}) to {basis['restated']:,.0f} — "
+                + ("an amended filing, so most likely a large restatement of error"
+                   if (basis.get("form") or "").endswith("/A") else
+                   "most likely a different company behind the same CIK (reverse acquisition, "
+                   "de-SPAC or common-control merger)")
+                + f"; either way the earlier filings are on another basis. Only facts filed on or "
+                f"after {basis['filed']} are read, so flows may be year-to-date rather than "
+                f"TTM until the new company has a year of filings; no figure splices the two.")
 
     def rows_for(tagmap, name):
         """Pick the tag with the most RECENT data, not the first with any rows —
@@ -2395,6 +2603,41 @@ def build(tk, cik_override=None):
                 f"printed statement ({_man_sh['doc']}, entered {_man_sh['entered']}). Quote "
                 f"on the figure. Market cap and EV inherit this: verify the quote before "
                 f"quoting the derivation.")
+
+    # PENNY / PRE-FUNDED WARRANTS (memo fincard-reverse-acquisition-and-penny-warrants,
+    # 2026-12-16): shares in all but name, missing from the cover count. A MANUAL count is
+    # already the PM's economic figure and is left alone.
+    _sh = F.get("shares_out")
+    if _sh and _sh.get("source") != "MANUAL — PM-verified" and inst_newest \
+            and _penny_gate(gaap, basis, _sh["value"], inst_newest):
+        try:
+            _acc, _pform, _pdate, _pfs = _latest_filing_facts(cik)
+            _econ, _pdet = _penny_warrant_shares(_pfs, _sh["value"], inst_newest)
+        except Exception as e:
+            _econ, _pdet = None, None
+            card["flags"].append(f"penny-warrant check failed ({type(e).__name__}: "
+                                 f"{str(e)[:60]}) — shares_out is the cover count only")
+        if _econ:
+            _pdet.update({"form": _pform, "filed": _pdate, "accession": _acc})
+            F["shares_out"] = {**_sh, "value": _econ, "dei_value": _sh["value"],
+                               "tag": f"{_sh['tag']} + penny warrants",
+                               "penny_warrants": _pdet,
+                               "note": (f"economic count: the cover count {_sh['value']:,.0f} "
+                                        f"plus {_pdet['warrant_shares']:,.0f} shares behind "
+                                        f"warrants at a nominal strike, read from the "
+                                        f"{_pform} filed {_pdate}")}
+            _how = (f"the filer's own total {_pdet['tag']} at {_pdet['asof']}"
+                    if _pdet["method"] == "filer total" else
+                    f"{len(_pdet['classes'])} warrant class(es) with a strike under "
+                    f"${PENNY_STRIKE} or named pre-funded")
+            card["flags"].append(
+                f"SHARES INCLUDE PENNY WARRANTS: cover count {_sh['value']:,.0f} + "
+                f"{_pdet['warrant_shares']:,.0f} warrant shares = {_econ:,.0f} ({_how}, "
+                f"{_pform} filed {_pdate}). Market cap and per-share figures use {_econ:,.0f}; "
+                f"Finnhub's market cap counts the cover shares only.")
+        elif _pdet:
+            card["flags"].append(f"penny warrants: {_pdet} — shares_out is the cover count "
+                                 f"only; check the equity note")
 
     # preferred liquidation preference — COMMON book value must exclude it (BOOK.md
     # fincard defect (b), 2026-08-13: ARI printed BVPS 9.79 against 8.47 true, because
@@ -2892,9 +3135,10 @@ def build(tk, cik_override=None):
         base = shp[0]  # oldest available dei point; span stated in the formula
         span = _days(base["asof"], F["shares_out"]["asof"])
         if span >= 175 and base["value"]:
+            _sh_now = F["shares_out"].get("dei_value", F["shares_out"]["value"])  # like for like
             put("share_count_change_pct",
-                (F["shares_out"]["value"] / base["value"] - 1) * 100,
-                f"{F['shares_out']['value']:,.0f} ({F['shares_out']['asof']}) vs "
+                (_sh_now / base["value"] - 1) * 100,
+                f"{_sh_now:,.0f} ({F['shares_out']['asof']}) vs "
                 f"{base['value']:,.0f} ({base['asof']}) over {span} days",
                 "positive = dilution, negative = net buybacks; span varies with dei history")
 
@@ -2941,11 +3185,17 @@ def build(tk, cik_override=None):
         mc = px * sh
         fh_mc = _finnhub_mktcap(tk)
         if fh_mc:
-            ratio = mc / fh_mc
-            fh_implied_price = fh_mc / sh
+            # Finnhub counts cover shares only: after a penny-warrant add, compare like for
+            # like, or every such card reads as a mismatch (and a multi-ticker one would be
+            # suppressed as NON-PRIMARY)
+            _cover_sh = F["shares_out"].get("dei_value") or sh
+            ratio = px * _cover_sh / fh_mc
+            fh_implied_price = fh_mc / _cover_sh
             card["cross_checks"]["market_cap_vs_finnhub"] = {
                 "computed": round(mc), "finnhub": round(fh_mc), "ratio": round(ratio, 3),
-                "fh_implied_price": round(fh_implied_price, 2), "ok": 0.9 <= ratio <= 1.1}
+                "fh_implied_price": round(fh_implied_price, 2), "ok": 0.9 <= ratio <= 1.1,
+                **({"compared_on": f"cover count {_cover_sh:,.0f} (market_cap adds penny "
+                                   f"warrants)"} if _cover_sh != sh else {})}
             if not (0.9 <= ratio <= 1.1) and _multi_ticker_cik:
                 _non_primary = True
                 card["flags"].append(

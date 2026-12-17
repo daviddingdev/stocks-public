@@ -689,7 +689,8 @@ def fincheck(d, card):
     if not isinstance(v, dict):
         return
     out = {"checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-           "doc": docs[0].name, "model": "qwen (local) extracts, code compares", "checks": {}}
+           "doc": docs[0].name, "model": "qwen (local) extracts, code compares", "checks": {},
+           **({"basis_change": card["basis_change"]} if card.get("basis_change") else {})}
     F, SER = card.get("figures", {}), card.get("series", {})
     txt_digits = re.sub(r"[,\s]", "", txt)  # verbatim-quote doctrine (see module docstring):
     # the model may only ASSERT what it can QUOTE — a doc_raw that isn't literally in the
@@ -726,7 +727,10 @@ def fincheck(d, card):
         # TTM — compare against every period the card's own series can construct
         cands = {"headline": abs(cardv)}
         qs = [q["value"] for q in (SER.get(key) or {}).get("quarters", [])[:4]]
-        for n in range(1, len(qs) + 1):
+        # after a reverse acquisition the card's quarters may straddle two companies, and a
+        # sum of them can hit the filing's number by coincidence (HOS cfo 2026-12-16 matched
+        # 'sum_last_3q'); on such a card only the headline figure is evidence
+        for n in range(1, (0 if card.get("basis_change") else len(qs)) + 1):
             cands[f"sum_last_{n}q"] = abs(sum(qs[:n]))
         match = next((f"{lbl} x{scale:g}" for lbl, cv in cands.items()
                       for scale in (1, 1e3, 1e6)
