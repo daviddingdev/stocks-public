@@ -199,7 +199,11 @@ INTERESTING = {"8-K", "8-K/A", "10-K", "10-Q", "4", "SC 13D", "SC 13G", "SC 13D/
                "DEFM14A", "DEF 14A", "PREM14A", "PRE 14A", "DEFA14A"}
 
 
-def edgar_filings(tickers, days=45):
+def edgar_filings(tickers, days=45, forms=None):
+    """Recent EDGAR filings per ticker. `forms` widens or narrows the form set for one caller
+    (brokera.py passes INTERESTING plus the registration forms, thesis memo 2026-12-25); None keeps
+    INTERESTING, so the agent feed and its handover comparison are unchanged."""
+    forms = INTERESTING if forms is None else set(forms)
     m = cik_map()
     cutoff = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     out = {}
@@ -217,7 +221,7 @@ def edgar_filings(tickers, days=45):
         rows = []
         for form, date, acc, doc, items in zip(rec["form"], rec["filingDate"], rec["accessionNumber"],
                                                rec["primaryDocument"], rec.get("items", [""] * len(rec["form"]))):
-            if date < cutoff or form not in INTERESTING:
+            if date < cutoff or form not in forms:
                 continue
             row = {"date": date, "form": form, "items": items,
                    "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc.replace('-', '')}/{doc}"}
